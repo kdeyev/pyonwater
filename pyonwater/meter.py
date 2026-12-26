@@ -112,6 +112,7 @@ class Meter:
             export_unit=export_unit,
             max_retries=max_retries,
             poll_interval=poll_interval,
+            reference_reading=self.reading,
         )
 
         return [self.convert_to_native(dp) for dp in historical_data]

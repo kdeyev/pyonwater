@@ -19,9 +19,14 @@ from conftest import (
 import pytest
 import pytz
 
-from pyonwater import EyeOnWaterAPIError, EyeOnWaterResponseIsEmpty, MeterReader
+from pyonwater import (
+    DataPoint,
+    EyeOnWaterAPIError,
+    EyeOnWaterResponseIsEmpty,
+    MeterReader,
+)
 from pyonwater.models import HistoricalData
-from pyonwater.models.units import AggregationLevel, RequestUnits
+from pyonwater.models.units import AggregationLevel, EOWUnits, NativeUnits, RequestUnits
 
 
 @pytest.mark.asyncio()
@@ -416,6 +421,117 @@ def test_parse_export_csv_normalizes_quarter_hour_intervals() -> None:
         timezone.localize(datetime.datetime(2026, 1, 31, 0, 15)),
         timezone.localize(datetime.datetime(2026, 1, 31, 0, 30)),
     ]
+
+
+def _export_csv(reads: list[str], unit: str = "CM") -> str:
+    rows = "".join(
+        f'2026-12-26 {hour:02d}:59,"{read}",{unit},0,Europe/Copenhagen\n'
+        for hour, read in enumerate(reads)
+    )
+    return f"Read_Time,Read,Read_Unit,Flow,Timezone\n{rows}"
+
+
+def test_parse_export_csv_decimal_comma_from_issue_report() -> None:
+    """A decimal-comma export (kdeyev/eyeonwater#195) parses reads and flows."""
+    reader = MeterReader(meter_uuid="meter_uuid", meter_id="meter_id")
+    raw_csv = (
+        "Account_ID,Meter_ID,Meter_SN,Read_Time,Timezone,Read,Read_Unit,"
+        "Read_Method,Flow_Time,Flow_Unit,Flow,Register\n"
+        'a,m,,2026-12-26 09:59,Europe/Copenhagen,"11,265",CM,Network,'
+        "2026-12-26 09:59,Cubic Meters,0,single\n"
+        'a,m,,2026-12-26 10:59,Europe/Copenhagen,"11,277",CM,Network,'
+        '2026-12-26 10:59,Cubic Meters,"0,012",single\n'
+    )
+
+    points = reader.parse_export_csv(raw_csv)
+
+    assert [point.reading for point in points] == [11.265, 11.277]  # nosec: B101
+    assert [point.flow_value for point in points] == [0.0, 0.012]  # nosec: B101
+
+
+@pytest.mark.parametrize(
+    ("reads", "expected"),
+    [
+        (["12,345.6", "12,346"], [12345.6, 12346.0]),
+        (["1.234,567", "1.235"], [1234.567, 1235.0]),
+        (["11,265", "12,5"], [11.265, 12.5]),
+        (["11,265", "1234,567"], [11.265, 1234.567]),
+        (["1\u00a0234,5", "1\u00a0235"], [1234.5, 1235.0]),
+        (["100.125", "100.25"], [100.125, 100.25]),
+    ],
+)
+def test_parse_export_csv_detects_decimal_separator_from_file(
+    reads: list[str],
+    expected: list[float],
+) -> None:
+    """One unambiguous value decides the separator for the whole file."""
+    reader = MeterReader(meter_uuid="meter_uuid", meter_id="meter_id")
+
+    points = reader.parse_export_csv(_export_csv(reads))
+
+    assert [point.reading for point in points] == expected  # nosec: B101
+
+
+@pytest.mark.parametrize(
+    ("reference", "expected"),
+    [
+        (
+            DataPoint(dt=datetime.datetime(2026, 12, 26), reading=11.3, unit="cm"),
+            11.265,
+        ),
+        (
+            DataPoint(dt=datetime.datetime(2026, 12, 26), reading=11300.0, unit="cm"),
+            11265.0,
+        ),
+        (
+            DataPoint(
+                dt=datetime.datetime(2026, 12, 26),
+                reading=11300.0,
+                unit=EOWUnits.UNIT_LITER,
+            ),
+            11.265,
+        ),
+    ],
+)
+def test_parse_export_csv_ambiguous_values_use_reference_reading(
+    reference: DataPoint,
+    expected: float,
+) -> None:
+    """When every value is ambiguous, the latest meter reading breaks the tie."""
+    reader = MeterReader(meter_uuid="meter_uuid", meter_id="meter_id")
+
+    points = reader.parse_export_csv(
+        _export_csv(["11,265", "11,265"]),
+        reference_reading=reference,
+    )
+
+    assert [point.reading for point in points] == [expected, expected]  # nosec: B101
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        None,
+        DataPoint(
+            dt=datetime.datetime(2026, 12, 26), reading=11.3, unit=NativeUnits.GAL
+        ),
+    ],
+)
+def test_parse_export_csv_ambiguous_values_without_usable_reference_are_skipped(
+    reference: DataPoint | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Ambiguous comma values are skipped rather than guessed."""
+    reader = MeterReader(meter_uuid="meter_uuid", meter_id="meter_id")
+
+    with caplog.at_level(logging.WARNING, logger="pyonwater.meter_reader"):
+        points = reader.parse_export_csv(
+            _export_csv(["11,265", "12"]),
+            reference_reading=reference,
+        )
+
+    assert [point.reading for point in points] == [12.0]  # nosec: B101
+    assert "Skipping unparsable CSV row" in caplog.text  # nosec: B101
 
 
 # ---------------------------------------------------------------------------
@@ -878,9 +994,14 @@ async def test_export_timezone_and_csv_parsing_run_in_executor() -> None:
         raw_csv: str,
         *,
         export_resolution: str | None = "hourly",
+        reference_reading: Any = None,
     ) -> list[Any]:
         parser_threads.append(threading.get_ident())
-        return original_parser(raw_csv, export_resolution=export_resolution)
+        return original_parser(
+            raw_csv,
+            export_resolution=export_resolution,
+            reference_reading=reference_reading,
+        )
 
     with (
         patch.object(reader, "_tzinfo", side_effect=tracked_tzinfo),
