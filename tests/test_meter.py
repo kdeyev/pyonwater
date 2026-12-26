@@ -337,6 +337,49 @@ async def test_meter_range_export_converts_and_preserves_cache(
     assert meter.last_historical_data[0].reading == 42.0  # nosec: B101
 
 
+async def test_meter_range_export_uses_latest_reading_for_ambiguous_decimal(
+    aiohttp_client: Any,
+) -> None:
+    """An ambiguous '42,125' export resolves against the meter's 42 CM reading."""
+    app = web.Application()
+    app.router.add_post("/account/signin", mock_signin_endpoint)
+    app.router.add_post(
+        "/api/2/residential/new_search",
+        change_units_decorator(mock_read_meter_endpoint, EOWUnits.UNIT_CM),
+    )
+
+    async def mock_export_initiate(_request: web.Request) -> web.Response:
+        return web.Response(text='{"task_id":"task-123"}')
+
+    async def mock_export_status(_request: web.Request) -> web.Response:
+        return web.Response(text='{"state":"done","result":{"url":"/export.csv"}}')
+
+    async def mock_export_csv(_request: web.Request) -> web.Response:
+        return web.Response(
+            text=(
+                "Read_Time,Read,Read_Unit,Flow,Timezone\n"
+                '2026-12-26 09:59,"42,125",CM,0,Europe/Copenhagen\n'
+            )
+        )
+
+    app.router.add_get("/reports/export_initiate", mock_export_initiate)
+    app.router.add_get("/reports/export_check_status/task-123", mock_export_status)
+    app.router.add_get("/export.csv", mock_export_csv)
+
+    websession = await aiohttp_client(app)
+    _, client = await build_client(websession)
+    meter = await build_meter(client)
+
+    data = await meter.read_historical_data_range_export(
+        client=client,
+        days_to_load=1,
+        export_unit="Cubic Meters",
+        poll_interval=0,
+    )
+
+    assert [point.reading for point in data] == [42.125]  # nosec: B101
+
+
 async def test_meter_convert_to_native_preserves_flow_and_end_dt(
     aiohttp_client: Any,
 ) -> None:

@@ -16,9 +16,14 @@ from pydantic import ValidationError
 import pytz
 from pytz.tzinfo import BaseTzInfo
 
-from .exceptions import EyeOnWaterAPIError, EyeOnWaterResponseIsEmpty
+from .exceptions import (
+    EyeOnWaterAPIError,
+    EyeOnWaterResponseIsEmpty,
+    EyeOnWaterUnitError,
+)
 from .models import DataPoint, HistoricalData, MeterInfo
-from .models.units import AggregationLevel, RequestUnits
+from .models.units import AggregationLevel, EOWUnits, NativeUnits, RequestUnits
+from .units import convert_to_native, deduce_native_units
 
 if TYPE_CHECKING:  # pragma: no cover
     from .client import Client
@@ -42,6 +47,90 @@ _EXPORT_RESOLUTION_DURATIONS = {
 }
 
 _LOGGER = logging.getLogger(__name__)
+
+_DECIMAL_SEPARATORS = (".", ",")
+_DIGIT_GROUP_SIZE = 3
+
+
+def _normalize_export_number(value: str) -> str:
+    """Drop whitespace, including non-breaking spaces used as digit grouping."""
+    return "".join(value.split())
+
+
+def _other_separator(separator: str) -> str:
+    return "," if separator == "." else "."
+
+
+def _is_grouped_integer(digits: str, grouping: str) -> bool:
+    """Return True if digits form a valid thousands-grouped integer."""
+    groups = digits.split(grouping)
+    return (
+        1 <= len(groups[0]) <= _DIGIT_GROUP_SIZE
+        and all(len(group) == _DIGIT_GROUP_SIZE for group in groups[1:])
+        and all(group.isdigit() for group in groups)
+    )
+
+
+def _decimal_separator_evidence(value: str) -> str | None:
+    """Return the decimal separator a single export number proves, if any.
+
+    ``1,234.5``, ``1.234.567``, ``0,012``, ``12,5`` and ``1234,567`` are
+    unambiguous. ``11,265`` is not: it is 11.265 with a decimal comma or 11265
+    with a grouping comma.
+    """
+    digits = value.lstrip("+-")
+    if "." in digits and "," in digits:
+        return "." if digits.rfind(".") > digits.rfind(",") else ","
+    separator = next((sep for sep in _DECIMAL_SEPARATORS if sep in digits), None)
+    if separator is None:
+        return None
+    if digits.count(separator) > 1:
+        if _is_grouped_integer(digits, separator):
+            return _other_separator(separator)
+        return None
+    integer = digits.split(separator)[0]
+    if not _is_grouped_integer(digits, separator) or integer.strip("0") == "":
+        return separator
+    return None
+
+
+def _parse_export_number(value: str, decimal_separator: str | None) -> float:
+    """Parse an export number using the detected decimal separator.
+
+    With no detected separator, keep the historical behaviour of ``float()``:
+    ``.`` is the decimal point and values containing ``,`` are rejected.
+    """
+    text = _normalize_export_number(value)
+    if decimal_separator is None:
+        return float(text)
+    grouping = _other_separator(decimal_separator)
+    integer, _, fraction = text.partition(decimal_separator)
+    if grouping in fraction or decimal_separator in fraction:
+        msg = f"Invalid export number: {value}"
+        raise ValueError(msg)
+    if grouping in integer:
+        sign = integer[0] if integer[:1] in ("+", "-") else ""
+        digits = integer[len(sign) :]
+        if not _is_grouped_integer(digits, grouping):
+            msg = f"Invalid export number: {value}"
+            raise ValueError(msg)
+        integer = sign + digits.replace(grouping, "")
+    return float(f"{integer}.{fraction}" if fraction else integer)
+
+
+def _distance_to_reference(value: float, unit: str, reference: DataPoint) -> float:
+    """Return |value - reference| after converting both to the same unit."""
+    try:
+        native_unit = NativeUnits(reference.unit)
+        reference_value = reference.reading
+    except ValueError:
+        reference_unit = EOWUnits(reference.unit)
+        native_unit = deduce_native_units(reference_unit)
+        reference_value = convert_to_native(
+            native_unit, reference_unit, reference.reading
+        )
+    native_value = convert_to_native(native_unit, EOWUnits(unit), value)
+    return abs(native_value - reference_value)
 
 
 class MeterReader:
@@ -403,8 +492,13 @@ class MeterReader:
         export_unit: str = "Gallons",
         max_retries: int = 30,
         poll_interval: float = 2.0,
+        reference_reading: DataPoint | None = None,
     ) -> list[DataPoint]:
-        """Retrieve historical data via the export range API."""
+        """Retrieve historical data via the export range API.
+
+        ``reference_reading`` is the meter's latest reading, used to resolve an
+        ambiguous decimal separator in the export (see ``parse_export_csv``).
+        """
         if days_to_load < 1:
             msg = f"days_to_load must be at least 1, got {days_to_load}"
             raise ValueError(msg)
@@ -488,6 +582,7 @@ class MeterReader:
                 self.parse_export_csv,
                 raw_csv,
                 export_resolution=export_resolution,
+                reference_reading=reference_reading,
             ),
         )
         _LOGGER.debug("Parsed %d export data points for task %s", len(points), task_id)
@@ -582,14 +677,23 @@ class MeterReader:
         raw_csv: str,
         *,
         export_resolution: str | None = "hourly",
+        reference_reading: DataPoint | None = None,
     ) -> list[DataPoint]:
-        """Parse range export CSV into data points."""
+        """Parse range export CSV into data points.
+
+        The decimal separator is detected from the whole file, because some
+        accounts export ``11,265`` meaning 11.265. When every value is
+        ambiguous, ``reference_reading`` (the meter's latest reading) picks the
+        interpretation closest to it; without one, values containing ``,`` are
+        skipped rather than guessed.
+        """
         if not raw_csv:
             return []
 
-        reader = csv.DictReader(raw_csv.splitlines())
+        rows = list(csv.DictReader(raw_csv.splitlines()))
+        decimal_separator = self._export_decimal_separator(rows, reference_reading)
         points: list[DataPoint] = []
-        for row in reader:
+        for row in rows:
             read_time = row.get("Read_Time") or row.get("Read Time")
             timezone_name = row.get("Timezone") or "UTC"
             read_value = row.get("Read")
@@ -600,11 +704,15 @@ class MeterReader:
             try:
                 dt_value = self.parse_export_datetime(read_time)
                 timezone = pytz.timezone(timezone_name)
-                reading = float(read_value)
+                reading = _parse_export_number(read_value, decimal_separator)
                 flow_str = (
                     flow_value if isinstance(flow_value, str) and flow_value else None
                 )
-                flow = float(flow_str) if flow_str is not None else None
+                flow = (
+                    _parse_export_number(flow_str, decimal_separator)
+                    if flow_str is not None
+                    else None
+                )
                 start_dt, end_dt = self._export_interval_bounds(
                     dt_value,
                     timezone,
@@ -625,6 +733,90 @@ class MeterReader:
 
         points.sort(key=lambda d: d.dt)
         return points
+
+    def _export_decimal_separator(
+        self,
+        rows: list[dict[str, str | None]],
+        reference_reading: DataPoint | None,
+    ) -> str | None:
+        """Detect the export's decimal separator, or None if undetermined."""
+        votes = dict.fromkeys(_DECIMAL_SEPARATORS, 0)
+        for row in rows:
+            for key in ("Read", "Flow"):
+                value = row.get(key)
+                if not isinstance(value, str) or not value:
+                    continue
+                evidence = _decimal_separator_evidence(_normalize_export_number(value))
+                if evidence is not None:
+                    votes[evidence] += 1
+
+        proven = [sep for sep in _DECIMAL_SEPARATORS if votes[sep]]
+        if len(proven) == 1:
+            _LOGGER.debug("Export CSV uses %r as the decimal separator", proven[0])
+            return proven[0]
+        if proven:
+            _LOGGER.warning(
+                "Export CSV mixes decimal separators (%d values use '.', %d use ',')",
+                votes["."],
+                votes[","],
+            )
+
+        separator = self._decimal_separator_from_reference(rows, reference_reading)
+        if separator is not None:
+            _LOGGER.debug(
+                "Export CSV uses %r as the decimal separator (closest to the "
+                "latest meter reading)",
+                separator,
+            )
+        return separator
+
+    def _decimal_separator_from_reference(
+        self,
+        rows: list[dict[str, str | None]],
+        reference_reading: DataPoint | None,
+    ) -> str | None:
+        """Pick the separator that puts the latest read closest to the reference."""
+        if reference_reading is None:
+            return None
+        latest = self._latest_read_with_separator(rows)
+        if latest is None:
+            return None
+
+        read_value, read_unit = latest
+        distances: dict[str, float] = {}
+        for separator in _DECIMAL_SEPARATORS:
+            try:
+                value = _parse_export_number(read_value, separator)
+                distances[separator] = _distance_to_reference(
+                    value, read_unit, reference_reading
+                )
+            except (ValueError, EyeOnWaterUnitError):
+                continue
+        if not distances:
+            return None
+        return min(distances, key=lambda sep: distances[sep])
+
+    def _latest_read_with_separator(
+        self,
+        rows: list[dict[str, str | None]],
+    ) -> tuple[str, str] | None:
+        """Return (read, unit) of the newest row whose read has a separator."""
+        latest: tuple[datetime.datetime, str, str] | None = None
+        for row in rows:
+            read_time = row.get("Read_Time") or row.get("Read Time")
+            read_value = row.get("Read")
+            read_unit = row.get("Read_Unit") or row.get("Read Unit") or row.get("Unit")
+            if not read_time or not read_value or not read_unit:
+                continue
+            if not any(sep in read_value for sep in _DECIMAL_SEPARATORS):
+                continue
+            try:
+                dt_value = self.parse_export_datetime(read_time).replace(tzinfo=None)
+            except ValueError:
+                continue
+            if latest is None or dt_value >= latest[0]:
+                latest = (dt_value, read_value, read_unit)
+        return None if latest is None else (latest[1], latest[2])
 
     @staticmethod
     def parse_export_datetime(value: str) -> datetime.datetime:
