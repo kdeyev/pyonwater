@@ -637,7 +637,7 @@ async def test_export_range_missing_url(aiohttp_client: Any) -> None:
 
 @pytest.mark.asyncio()
 async def test_poll_export_task_error_state(aiohttp_client: Any) -> None:
-    """EyeOnWaterAPIError raised when poll returns error state with message."""
+    """The export error does not repeat the server's message."""
     app = web.Application()
     app.router.add_post("/account/signin", mock_signin_endpoint)
 
@@ -657,7 +657,7 @@ async def test_poll_export_task_error_state(aiohttp_client: Any) -> None:
     reader = MeterReader(meter_uuid="meter_uuid", meter_id="meter_id")
 
     with patch("pyonwater.meter_reader.asyncio.sleep"):
-        with pytest.raises(EyeOnWaterAPIError, match="Something went wrong"):
+        with pytest.raises(EyeOnWaterAPIError, match="^Export task error$"):
             await reader.read_historical_data_range_export(
                 client, days_to_load=1, poll_interval=0.0
             )
@@ -1254,6 +1254,10 @@ async def test_historical_validation_error_omits_input_values(
     [
         ([f"<html>{PRIVATE}</html>"], "not JSON"),
         ([json.dumps({"user": PRIVATE})], r"keys: \['user'\]"),
+        (
+            ['{"task_id": "t"}', json.dumps({"state": "error", "message": PRIVATE})],
+            "Export task error",
+        ),
         (
             ['{"task_id": "t"}', json.dumps({"state": "done", "user": PRIVATE})],
             "Export result missing URL",

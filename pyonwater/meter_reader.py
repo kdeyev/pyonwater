@@ -656,7 +656,8 @@ class MeterReader:
             if state == "done":
                 return status
             if state == "error":
-                msg = status.get("message", "Export task error")
+                _LOGGER.debug("Export task error: %s", status.get("message"))
+                msg = "Export task error"
                 raise EyeOnWaterAPIError(msg)
 
         _LOGGER.debug("Export task did not complete, last status: %s", status)
