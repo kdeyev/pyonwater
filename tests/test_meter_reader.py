@@ -4,6 +4,7 @@ import datetime
 import json
 import logging
 import threading
+import traceback
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -1187,3 +1188,123 @@ async def test_export_range_uses_meter_timezone(aiohttp_client: Any) -> None:
 
     assert captured_params["end-date"] == "07/01/2026"  # nosec: B101
     assert captured_params["start-date"] == "06/29/2026"  # nosec: B101
+
+
+# ---------------------------------------------------------------------------
+# Account data must stay out of exception messages and non-DEBUG logs
+# ---------------------------------------------------------------------------
+
+PRIVATE = "jane@example.com"
+
+
+def _assert_private_only_at_debug(caplog: pytest.LogCaptureFixture) -> None:
+    levels = {r.levelno for r in caplog.records if PRIVATE in r.getMessage()}
+    assert levels == {logging.DEBUG}  # nosec: B101
+
+
+@pytest.mark.asyncio()
+async def test_meter_info_validation_error_omits_account_data(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The error names the bad field but not the payload, even in a traceback."""
+    source = {"register_0": PRIVATE, "account": {"email": PRIVATE}}
+    client = AsyncMock()
+    client.request.return_value = json.dumps(
+        {"elastic_results": {"hits": {"hits": [{"_source": source}]}}}
+    )
+    reader = MeterReader(meter_uuid="meter_uuid", meter_id="meter_id")
+
+    with caplog.at_level(logging.DEBUG, logger="pyonwater.meter_reader"):
+        with pytest.raises(EyeOnWaterAPIError, match="register_0") as exc_info:
+            await reader.read_meter_info(client)
+
+    assert PRIVATE not in "".join(  # nosec: B101
+        traceback.format_exception(exc_info.value)
+    )
+    _assert_private_only_at_debug(caplog)
+
+
+@pytest.mark.asyncio()
+async def test_historical_validation_error_omits_input_values(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Consumption validation errors do not echo input values."""
+    client = AsyncMock()
+    client.request.return_value = json.dumps({"timeseries": PRIVATE})
+    reader = MeterReader(meter_uuid="meter_uuid", meter_id="meter_id")
+
+    with caplog.at_level(logging.DEBUG, logger="pyonwater.meter_reader"):
+        with pytest.raises(EyeOnWaterAPIError, match="timeseries") as exc_info:
+            await reader.read_historical_data_one_day(
+                client=client,
+                date=datetime.datetime(2026, 1, 1),
+                aggregation=AggregationLevel.HOURLY,
+                units=None,
+            )
+
+    assert PRIVATE not in "".join(  # nosec: B101
+        traceback.format_exception(exc_info.value)
+    )
+    _assert_private_only_at_debug(caplog)
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    ("responses", "expected"),
+    [
+        ([f"<html>{PRIVATE}</html>"], "not JSON"),
+        ([json.dumps({"user": PRIVATE})], r"keys: \['user'\]"),
+        (
+            ['{"task_id": "t"}', json.dumps({"state": "done", "user": PRIVATE})],
+            "Export result missing URL",
+        ),
+        (
+            ['{"task_id": "t"}', json.dumps({"state": "pending", "user": PRIVATE})],
+            "last state: pending",
+        ),
+        (
+            [
+                '{"task_id": "t"}',
+                json.dumps({"state": "done", "result": {"url": f"ftp://{PRIVATE}"}}),
+            ],
+            "Unsupported export url format",
+        ),
+    ],
+)
+async def test_export_errors_omit_response_contents(
+    responses: list[str],
+    expected: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Export errors describe the problem without echoing the response."""
+    client = AsyncMock()
+    client.request.side_effect = responses
+    reader = MeterReader(meter_uuid="meter_uuid", meter_id="meter_id")
+
+    with caplog.at_level(logging.DEBUG, logger="pyonwater.meter_reader"):
+        with pytest.raises(EyeOnWaterAPIError, match=expected) as exc_info:
+            await reader.read_historical_data_range_export(
+                client, days_to_load=1, max_retries=1
+            )
+
+    assert PRIVATE not in str(exc_info.value)  # nosec: B101
+    _assert_private_only_at_debug(caplog)
+
+
+def test_unparsable_csv_row_warning_omits_account_columns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The skipped-row warning keeps the reading but drops account columns."""
+    reader = MeterReader(meter_uuid="meter_uuid", meter_id="meter_id")
+    raw_csv = (
+        "Account_ID,Meter_ID,Read_Time,Timezone,Read,Read_Unit\n"
+        "acct-123,meter-456,not-a-date,US/Pacific,101.5,GAL\n"
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="pyonwater.meter_reader"):
+        assert reader.parse_export_csv(raw_csv) == []  # nosec: B101
+
+    assert "not-a-date" in caplog.text  # nosec: B101
+    assert "101.5" in caplog.text  # nosec: B101
+    assert "acct-123" not in caplog.text  # nosec: B101
+    assert "meter-456" not in caplog.text  # nosec: B101
