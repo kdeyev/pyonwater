@@ -51,6 +51,34 @@ _LOGGER = logging.getLogger(__name__)
 _DECIMAL_SEPARATORS = (".", ",")
 _DIGIT_GROUP_SIZE = 3
 
+# Export columns that are safe to log; others identify the account or meter.
+_LOGGABLE_EXPORT_COLUMNS = frozenset(
+    {
+        "Read_Time",
+        "Read Time",
+        "Timezone",
+        "Read",
+        "Read_Unit",
+        "Read Unit",
+        "Unit",
+        "Flow",
+    }
+)
+
+
+def _describe_validation_error(error: ValidationError) -> str:
+    """Summarise a validation error by field and problem, without input values.
+
+    Callers log exception messages, and users paste those logs into bug reports,
+    so the messages must not contain account data from the API response.
+    """
+    return "; ".join(
+        f"{'.'.join(str(part) for part in err['loc'])}: {err['msg']}"
+        for err in error.errors(
+            include_url=False, include_context=False, include_input=False
+        )
+    )
+
 
 def _normalize_export_number(value: str) -> str:
     """Drop whitespace, including non-breaking spaces used as digit grouping."""
@@ -198,8 +226,11 @@ class MeterReader:
         try:
             meter_info = MeterInfo.model_validate(meters[0]["_source"])
         except ValidationError as e:
-            msg = f"Unexpected EOW response {e} with payload {meters[0]['_source']}"
-            raise EyeOnWaterAPIError(msg) from e
+            _LOGGER.debug("Meter info that failed validation: %s", meters[0]["_source"])
+            msg = f"Unexpected EOW response: {_describe_validation_error(e)}"
+            # "from None": a chained ValidationError would print the input values
+            # in tracebacks.
+            raise EyeOnWaterAPIError(msg) from None
 
         return meter_info
 
@@ -456,15 +487,15 @@ class MeterReader:
             _LOGGER.error(
                 "Pydantic validation error for %s: %s",
                 date.strftime("%Y-%m-%d"),
-                e,
+                _describe_validation_error(e),
             )
             if _LOGGER.isEnabledFor(logging.DEBUG):
                 _LOGGER.debug(
                     "Raw API response (first 1000 chars): %s",
                     raw_data[:1000] if raw_data else "None",
                 )
-            msg = f"Unexpected EOW response {e}"
-            raise EyeOnWaterAPIError(msg) from e
+            msg = f"Unexpected EOW response: {_describe_validation_error(e)}"
+            raise EyeOnWaterAPIError(msg) from None
 
         key = f"{self.meter_uuid},0"
         if key not in data.timeseries:
@@ -544,12 +575,14 @@ class MeterReader:
         try:
             payload = json.loads(raw)
         except (json.JSONDecodeError, ValueError) as exc:
-            msg = f"Unexpected export initiate response: {raw[:200]}"
+            _LOGGER.debug("Unexpected export initiate response: %s", raw[:200])
+            msg = "Unexpected export initiate response (not JSON)"
             raise EyeOnWaterAPIError(msg) from exc
 
         task_id = payload.get("task_id")
         if not task_id:
-            msg = f"Export task id not found in response: {payload}"
+            _LOGGER.debug("Export initiate response without task id: %s", payload)
+            msg = f"Export task id not found in response (keys: {sorted(payload)})"
             raise EyeOnWaterAPIError(msg)
         _LOGGER.debug(
             "Initiated export for meter %s with task_id %s",
@@ -568,7 +601,8 @@ class MeterReader:
             except (json.JSONDecodeError, ValueError):
                 result = None
         if not isinstance(result, dict) or "url" not in result:
-            msg = f"Export result missing URL: {status}"
+            _LOGGER.debug("Export result without URL: %s", status)
+            msg = "Export result missing URL"
             raise EyeOnWaterAPIError(msg)
 
         export_path = self.normalize_export_path(cast(str, result["url"]))
@@ -622,10 +656,13 @@ class MeterReader:
             if state == "done":
                 return status
             if state == "error":
-                msg = status.get("message", "Export task error")
+                _LOGGER.debug("Export task error: %s", status.get("message"))
+                msg = "Export task error"
                 raise EyeOnWaterAPIError(msg)
 
-        msg = f"Export task did not complete: {status}"
+        _LOGGER.debug("Export task did not complete, last status: %s", status)
+        state = status.get("state") if isinstance(status, dict) else None
+        msg = f"Export task did not complete (last state: {state})"
         raise EyeOnWaterAPIError(msg)
 
     @staticmethod
@@ -640,7 +677,8 @@ class MeterReader:
                 if parsed.query:
                     path = f"{path}?{parsed.query}"
                 return path
-        msg = f"Unsupported export url format: {export_url}"
+        _LOGGER.debug("Unsupported export url: %s", export_url)
+        msg = "Unsupported export url format"
         raise EyeOnWaterAPIError(msg)
 
     @classmethod
@@ -719,7 +757,10 @@ class MeterReader:
                     export_resolution,
                 )
             except (ValueError, KeyError, pytz.UnknownTimeZoneError):
-                _LOGGER.warning("Skipping unparsable CSV row: %s", row)
+                _LOGGER.warning(
+                    "Skipping unparsable CSV row: %s",
+                    {k: v for k, v in row.items() if k in _LOGGABLE_EXPORT_COLUMNS},
+                )
                 continue
             points.append(
                 DataPoint(

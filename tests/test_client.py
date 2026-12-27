@@ -606,7 +606,7 @@ async def test_request_logs_short_error_payload_unchanged(
     client.authenticated = True
     client.token_expiration = datetime.datetime.now() + datetime.timedelta(hours=1)
 
-    with caplog.at_level(logging.ERROR, logger="pyonwater.client"):
+    with caplog.at_level(logging.DEBUG, logger="pyonwater.client"):
         with pytest.raises(EyeOnWaterAPIError, match="Request failed: 503"):
             await client.request("/dashboard/user", "get")
         with pytest.raises(EyeOnWaterAPIError, match="Request failed: 503"):
@@ -637,13 +637,36 @@ async def test_request_logs_long_error_payload_truncated(
     client.authenticated = True
     client.token_expiration = datetime.datetime.now() + datetime.timedelta(hours=1)
 
-    with caplog.at_level(logging.ERROR, logger="pyonwater.client"):
+    with caplog.at_level(logging.DEBUG, logger="pyonwater.client"):
         with pytest.raises(EyeOnWaterAPIError, match="Request failed: 503"):
             await client.request("/dashboard/user", "get")
 
     expected = "X" * 1000 + "..."
     assert expected in caplog.text  # nosec: B101
     assert payload not in caplog.text  # nosec: B101
+
+
+@pytest.mark.asyncio()
+async def test_request_failure_keeps_body_out_of_error_and_exception(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The response body appears only at DEBUG, not at ERROR or in the exception."""
+    response = MagicMock(status=503)
+    response.text = AsyncMock(return_value="body for jane@example.com")
+    websession = MagicMock()
+    websession.request = AsyncMock(return_value=response)
+    account = Account(eow_hostname="", username="u", password="p")  # nosec: B106
+    client = Client(websession=websession, account=account)
+    client.authenticated = True
+    client.token_expiration = datetime.datetime.now() + datetime.timedelta(hours=1)
+
+    with caplog.at_level(logging.DEBUG, logger="pyonwater.client"):
+        with pytest.raises(EyeOnWaterAPIError) as exc_info:
+            await client.request("/dashboard/user", "get")
+
+    assert "jane@example.com" not in str(exc_info.value)  # nosec: B101
+    levels = {r.levelno for r in caplog.records if "jane@" in r.getMessage()}
+    assert levels == {logging.DEBUG}  # nosec: B101
 
 
 # ---------------------------------------------------------------------------
